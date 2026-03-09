@@ -19,8 +19,13 @@
 
 #include <assert.h>
 #include <signal.h>
-#include <sys/epoll.h>
-#include <sys/timerfd.h>
+#ifdef __linux__
+#    include <sys/epoll.h>
+#    include <sys/timerfd.h>
+#else
+#    include <sys/event.h>
+#    include <unordered_map>
+#endif
 #include <unistd.h>
 
 #include <atomic>
@@ -88,7 +93,11 @@ int Mainloop::open()
         return -EBUSY;
     }
 
+#ifdef __linux__
     epollfd = epoll_create1(EPOLL_CLOEXEC);
+#else
+    epollfd = kqueue();
+#endif
 
     if (epollfd == -1) {
         log_error("%m");
@@ -102,6 +111,7 @@ int Mainloop::open()
 
 int Mainloop::mod_fd(int fd, void *data, int events) const
 {
+#ifdef __linux__
     struct epoll_event epev = {};
 
     epev.events = events;
@@ -111,12 +121,32 @@ int Mainloop::mod_fd(int fd, void *data, int events) const
         log_error("Could not mod fd (%m)");
         return -1;
     }
+#else
+    struct kevent ev[2];
+    int n = 0;
+    // Delete both filters first; ignore errors if they weren't registered
+    EV_SET(&ev[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    EV_SET(&ev[n++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(epollfd, ev, n, nullptr, 0, nullptr);
+    n = 0;
+    if (events & EPOLLIN) {
+        EV_SET(&ev[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, data);
+    }
+    if (events & EPOLLOUT) {
+        EV_SET(&ev[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, data);
+    }
+    if (n > 0 && kevent(epollfd, ev, n, nullptr, 0, nullptr) < 0) {
+        log_error("Could not mod fd (%m)");
+        return -1;
+    }
+#endif
 
     return 0;
 }
 
 int Mainloop::add_fd(int fd, void *data, int events) const
 {
+#ifdef __linux__
     struct epoll_event epev = {};
 
     epev.events = events;
@@ -126,16 +156,48 @@ int Mainloop::add_fd(int fd, void *data, int events) const
         log_error("Could not add fd to epoll (%m)");
         return -1;
     }
+#else
+    struct kevent ev[2];
+    int n = 0;
+    if (events & EPOLLIN) {
+        EV_SET(&ev[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, data);
+    }
+    if (events & EPOLLOUT) {
+        EV_SET(&ev[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, data);
+    }
+    if (n > 0 && kevent(epollfd, ev, n, nullptr, 0, nullptr) < 0) {
+        log_error("Could not add fd to kqueue (%m)");
+        return -1;
+    }
+#endif
 
     return 0;
 }
 
 int Mainloop::remove_fd(int fd) const
 {
+#ifdef __linux__
     if (epoll_ctl(epollfd, EPOLL_CTL_DEL, fd, nullptr) < 0) {
         log_error("Could not remove fd from epoll (%m)");
         return -1;
     }
+#else
+    // Remove read/write filters; ignore errors (filter may not be registered)
+    struct kevent ev[2];
+    EV_SET(&ev[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    EV_SET(&ev[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    kevent(epollfd, ev, 2, nullptr, 0, nullptr);
+
+    // If this is a timer pipe, also remove EVFILT_TIMER and close the write end
+    auto it = _timer_write_ends.find(fd);
+    if (it != _timer_write_ends.end()) {
+        EV_SET(&ev[0], fd, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+        kevent(epollfd, &ev[0], 1, nullptr, 0, nullptr);
+        ::close(it->second); // close write end
+        ::close(fd);         // close read end
+        _timer_write_ends.erase(it);
+    }
+#endif
 
     return 0;
 }
@@ -245,7 +307,6 @@ accept_error:
 int Mainloop::loop()
 {
     const int max_events = 8;
-    struct epoll_event events[max_events];
     int r;
 
     if (epollfd < 0) {
@@ -257,6 +318,9 @@ int Mainloop::loop()
     add_timeout(LOG_AGGREGATE_INTERVAL_SEC * MSEC_PER_SEC,
                 std::bind(&Mainloop::_log_aggregate_timeout, this, std::placeholders::_1),
                 this);
+
+#ifdef __linux__
+    struct epoll_event events[max_events];
 
     while (!should_exit.load(std::memory_order_relaxed)) {
         int i;
@@ -277,7 +341,6 @@ int Mainloop::loop()
             if (events[i].events & EPOLLIN) {
                 int rd = p->handle_read();
                 if (rd < 0 && !p->is_valid()) {
-                    // Only TcpEndpoint may become invalid after a read
                     should_process_tcp_hangups = true;
                 }
             }
@@ -306,6 +369,63 @@ int Mainloop::loop()
 
         _del_timeouts();
     }
+#else  /* macOS kqueue */
+    struct kevent events[max_events];
+
+    while (!should_exit.load(std::memory_order_relaxed)) {
+        r = kevent(epollfd, nullptr, 0, events, max_events, nullptr);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+
+        for (int i = 0; i < r; i++) {
+            // EVFILT_TIMER: write to the associated pipe to wake handle_read()
+            if (events[i].filter == EVFILT_TIMER) {
+                int write_fd = (int)(intptr_t)events[i].udata;
+                uint64_t val = 1;
+                (void)write(write_fd, &val, sizeof(val));
+                continue;
+            }
+
+            if (events[i].udata == &g_tcp_fd) {
+                handle_tcp_connection();
+                continue;
+            }
+
+            auto *p = static_cast<Pollable *>(events[i].udata);
+
+            if (events[i].filter == EVFILT_READ) {
+                int rd = p->handle_read();
+                if (rd < 0 && !p->is_valid()) {
+                    should_process_tcp_hangups = true;
+                }
+            }
+
+            if (events[i].filter == EVFILT_WRITE) {
+                if (!p->handle_canwrite()) {
+                    mod_fd(p->fd, p, EPOLLIN);
+                }
+            }
+
+            if (events[i].flags & EV_ERROR) {
+                log_error("poll error for fd %i", p->fd);
+
+                if (p->is_critical()) {
+                    log_error("Critical fd %i got error, exiting", p->fd);
+                    request_exit(EXIT_FAILURE);
+                } else {
+                    log_debug("Non-critical fd %i, error is okay.", p->fd);
+                }
+            }
+        }
+
+        if (should_process_tcp_hangups) {
+            process_tcp_hangups();
+        }
+
+        _del_timeouts();
+    }
+#endif
 
     if (_log_endpoint != nullptr) {
         _log_endpoint->stop();
@@ -472,7 +592,10 @@ int Mainloop::tcp_open(unsigned long tcp_port)
     struct sockaddr_in6 sockaddr = {};
     int val = 1;
 
-    fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd != -1) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
     if (fd == -1) {
         log_error("TCP Server: Could not create tcp socket (%m)");
         return -1;
@@ -510,11 +633,31 @@ Timeout *Mainloop::add_timeout(uint32_t timeout_msec, std::function<bool(void *)
 
     assert_or_return(t, nullptr);
 
+#ifdef __linux__
     t->fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     if (t->fd < 0) {
         log_error("Unable to create timerfd: %m");
         goto error;
     }
+#else
+    {
+        int pipefd[2];
+        if (pipe(pipefd) < 0) {
+            log_error("Unable to create timer pipe: %m");
+            goto error;
+        }
+        t->fd = pipefd[0]; // readable end stored in Timeout
+        fcntl(pipefd[0], F_SETFL, fcntl(pipefd[0], F_GETFL) | O_NONBLOCK);
+        fcntl(pipefd[1], F_SETFL, fcntl(pipefd[1], F_GETFL) | O_NONBLOCK);
+        _timer_write_ends[pipefd[0]] = pipefd[1];
+
+        // Register EVFILT_TIMER; udata = write_fd (as void*) so the loop can write to the pipe
+        struct kevent ev;
+        EV_SET(&ev, pipefd[0], EVFILT_TIMER, EV_ADD | EV_ENABLE, 0, /* EVFILT_TIMER default unit is ms on macOS */
+               (timeout_msec > 0 ? timeout_msec : 1), (void *)(intptr_t)pipefd[1]);
+        kevent(epollfd, &ev, 1, nullptr, 0, nullptr);
+    }
+#endif
 
     mod_timeout(t, timeout_msec);
 
@@ -539,6 +682,7 @@ void Mainloop::del_timeout(Timeout *t)
 
 void Mainloop::mod_timeout(Timeout *t, uint32_t timeout_msec)
 {
+#ifdef __linux__
     struct itimerspec ts;
 
     ts.it_interval.tv_sec = timeout_msec / MSEC_PER_SEC;
@@ -547,6 +691,17 @@ void Mainloop::mod_timeout(Timeout *t, uint32_t timeout_msec)
     ts.it_value.tv_nsec = ts.it_interval.tv_nsec;
 
     timerfd_settime(t->fd, 0, &ts, nullptr);
+#else
+    auto it = _timer_write_ends.find(t->fd);
+    if (it == _timer_write_ends.end()) {
+        return;
+    }
+    int write_fd = it->second;
+    struct kevent ev;
+    EV_SET(&ev, t->fd, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0, /* EVFILT_TIMER default unit is ms on macOS */
+           (timeout_msec > 0 ? timeout_msec : 1), (void *)(intptr_t)write_fd);
+    kevent(epollfd, &ev, 1, nullptr, 0, nullptr);
+#endif
 }
 
 void Mainloop::_del_timeouts()

@@ -18,9 +18,20 @@
 #pragma once
 
 #include <arpa/inet.h>
-#include <asm/termbits.h>
+#ifdef __linux__
+#    include <asm/termbits.h>
+#else
+#    include <termios.h>
+#endif
 #include <errno.h>
 #include <inttypes.h>
+
+/* epoll event flags — defined natively on Linux, stubbed for other platforms */
+#ifndef __linux__
+#    define EPOLLIN  0x001
+#    define EPOLLOUT 0x004
+#    define EPOLLERR 0x008
+#endif
 
 #include <common/macro.h>
 

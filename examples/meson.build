@@ -10,9 +10,11 @@ heartbeat_print = executable('heartbeat-print',
         install: false,
 )
 
-px4_offboard_mode = executable('px4-offboard-mode',
-        ['px4-offboard-mode.cpp'],
-        include_directories: [mavlink_inc, src_inc],
-        link_with: libcommon_private,
-        install: false,
-)
+if host_machine.system() == 'linux'
+        px4_offboard_mode = executable('px4-offboard-mode',
+                ['px4-offboard-mode.cpp'],
+                include_directories: [mavlink_inc, src_inc],
+                link_with: libcommon_private,
+                install: false,
+        )
+endif

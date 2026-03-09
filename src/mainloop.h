@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/log.h"
@@ -78,6 +79,8 @@ public:
 
     int epollfd = -1;
     bool should_process_tcp_hangups = false;
+    /* macOS kqueue: maps timer pipe read_fd → write_fd */
+    mutable std::unordered_map<int, int> _timer_write_ends;
 
     /*
      * Return singleton for this class, tied to the main thread. It needds to

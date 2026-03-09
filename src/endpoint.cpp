@@ -27,19 +27,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
-#include <linux/serial.h>
+#ifdef __linux__
+#    include <linux/serial.h>
+#endif
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
+#ifdef __linux__
+#    include <sys/epoll.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#    include <IOKit/serial/ioss.h>
+#endif
 
 #include <common/log.h>
 #include <common/util.h>
@@ -798,12 +805,12 @@ bool UartEndpoint::setup(UartEndpointConfig conf)
 
 int UartEndpoint::set_speed(speed_t baudrate)
 {
-    struct termios2 tc;
-
     if (fd < 0) {
         return -1;
     }
 
+#ifdef __linux__
+    struct termios2 tc;
     bzero(&tc, sizeof(tc));
     if (ioctl(fd, TCGETS2, &tc) == -1) {
         log_error("UART [%d]%s: Could not get termios2 (%m)", fd, _name.c_str());
@@ -820,10 +827,17 @@ int UartEndpoint::set_speed(speed_t baudrate)
         log_error("Could not set terminal attributes (%m)");
         return -1;
     }
+#else
+    speed_t spd = baudrate;
+    if (ioctl(fd, IOSSIOSPEED, &spd) == -1) {
+        log_error("Could not set terminal speed (%m)");
+        return -1;
+    }
+#endif
 
     log_info("UART [%d]%s: speed = %u", fd, _name.c_str(), baudrate);
 
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+    if (tcflush(fd, TCIOFLUSH) == -1) {
         log_error("UART [%d]%s: Could not flush terminal (%m)", fd, _name.c_str());
         return -1;
     }
@@ -833,12 +847,12 @@ int UartEndpoint::set_speed(speed_t baudrate)
 
 int UartEndpoint::set_flow_control(bool enabled)
 {
-    struct termios2 tc;
-
     if (fd < 0) {
         return -1;
     }
 
+#ifdef __linux__
+    struct termios2 tc;
     bzero(&tc, sizeof(tc));
     if (ioctl(fd, TCGETS2, &tc) == -1) {
         log_error("UART [%d]%s: Could not get termios2 (%m)", fd, _name.c_str());
@@ -855,6 +869,24 @@ int UartEndpoint::set_flow_control(bool enabled)
         log_error("UART [%d]%s: Could not set terminal attributes (%m)", fd, _name.c_str());
         return -1;
     }
+#else
+    struct termios tc;
+    if (tcgetattr(fd, &tc) == -1) {
+        log_error("UART [%d]%s: Could not get termios (%m)", fd, _name.c_str());
+        return -1;
+    }
+
+    if (enabled) {
+        tc.c_cflag |= CRTSCTS;
+    } else {
+        tc.c_cflag &= ~CRTSCTS;
+    }
+
+    if (tcsetattr(fd, TCSANOW, &tc) == -1) {
+        log_error("UART [%d]%s: Could not set terminal attributes (%m)", fd, _name.c_str());
+        return -1;
+    }
+#endif
 
     log_info("UART [%d]%s: flowcontrol = %s", fd, _name.c_str(), enabled ? "enabled" : "disabled");
 
@@ -863,8 +895,6 @@ int UartEndpoint::set_flow_control(bool enabled)
 
 bool UartEndpoint::open(const char *path)
 {
-    struct termios2 tc;
-
     fd = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) {
         log_error("Could not open %s (%m)", path);
@@ -876,67 +906,82 @@ bool UartEndpoint::open(const char *path)
         goto fail;
     }
 
-    bzero(&tc, sizeof(tc));
-
-    if (ioctl(fd, TCGETS2, &tc) == -1) {
-        log_error("Could not get termios2 on %s (%m)", path);
-        goto fail;
-    }
-
-    tc.c_iflag &= ~(IGNBRK | BRKINT | ICRNL | INLCR | PARMRK | INPCK | ISTRIP | IXON);
-    tc.c_oflag &= ~(OCRNL | ONLCR | ONLRET | ONOCR | OFILL | OPOST);
-
-    tc.c_lflag &= ~(ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | ECHONL | ICANON | IEXTEN | ISIG);
-
-    /* never send SIGTTOU*/
-    tc.c_lflag &= ~(TOSTOP);
-
-    /* disable flow control */
-    tc.c_cflag &= ~(CRTSCTS);
-    tc.c_cflag &= ~(CSIZE | PARENB);
-
-    /* ignore modem control lines */
-    tc.c_cflag |= CLOCAL;
-
-    /* 8 bits */
-    tc.c_cflag |= CS8;
-
-    /* we use epoll to get notification of available bytes */
-    tc.c_cc[VMIN] = 0;
-    tc.c_cc[VTIME] = 0;
-
-    if (ioctl(fd, TCSETS2, &tc) == -1) {
-        log_error("Could not set terminal attributes on %s (%m)", path);
-        goto fail;
-    }
-
-    // For Linux, set high speed polling at the chip
-    // level. Since this routine relies on a USB latency
-    // change at the chip level it may fail on certain
-    // chip sets if their driver does not support this
-    // configuration request
-
+#ifdef __linux__
     {
-        struct serial_struct serial_ctl;
+        struct termios2 tc;
+        bzero(&tc, sizeof(tc));
 
-        int result = ioctl(fd, TIOCGSERIAL, &serial_ctl);
-        if (result < 0) {
-            log_warning("Error while trying to read serial port configuration on %s: %m", path);
-            goto set_latency_failed;
+        if (ioctl(fd, TCGETS2, &tc) == -1) {
+            log_error("Could not get termios2 on %s (%m)", path);
+            goto fail;
         }
 
-        serial_ctl.flags |= ASYNC_LOW_LATENCY;
+        tc.c_iflag &= ~(IGNBRK | BRKINT | ICRNL | INLCR | PARMRK | INPCK | ISTRIP | IXON);
+        tc.c_oflag &= ~(OCRNL | ONLCR | ONLRET | ONOCR | OFILL | OPOST);
 
-        result = ioctl(fd, TIOCSSERIAL, &serial_ctl);
-        if (result < 0) {
-            if (errno != ENODEV && errno != ENOTTY) {
-                log_warning("Error while trying to write serial port latency on %s: %m", path);
+        tc.c_lflag
+            &= ~(ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | ECHONL | ICANON | IEXTEN | ISIG);
+        tc.c_lflag &= ~(TOSTOP);
+        tc.c_cflag &= ~(CRTSCTS);
+        tc.c_cflag &= ~(CSIZE | PARENB);
+        tc.c_cflag |= CLOCAL;
+        tc.c_cflag |= CS8;
+        tc.c_cc[VMIN] = 0;
+        tc.c_cc[VTIME] = 0;
+
+        if (ioctl(fd, TCSETS2, &tc) == -1) {
+            log_error("Could not set terminal attributes on %s (%m)", path);
+            goto fail;
+        }
+
+        // Set high speed polling at the chip level (USB latency). May fail on some drivers.
+        {
+            struct serial_struct serial_ctl;
+            int result = ioctl(fd, TIOCGSERIAL, &serial_ctl);
+            if (result < 0) {
+                log_warning("Error while trying to read serial port configuration on %s: %m",
+                            path);
+                goto set_latency_failed;
+            }
+            serial_ctl.flags |= ASYNC_LOW_LATENCY;
+            result = ioctl(fd, TIOCSSERIAL, &serial_ctl);
+            if (result < 0) {
+                if (errno != ENODEV && errno != ENOTTY) {
+                    log_warning("Error while trying to write serial port latency on %s: %m", path);
+                }
             }
         }
     }
+#else
+    {
+        struct termios tc;
+        if (tcgetattr(fd, &tc) == -1) {
+            log_error("Could not get termios on %s (%m)", path);
+            goto fail;
+        }
 
+        tc.c_iflag &= ~(IGNBRK | BRKINT | ICRNL | INLCR | PARMRK | INPCK | ISTRIP | IXON);
+        tc.c_oflag &= ~(OCRNL | ONLCR | ONLRET | ONOCR | OFILL | OPOST);
+        tc.c_lflag
+            &= ~(ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | ECHONL | ICANON | IEXTEN | ISIG);
+        tc.c_lflag &= ~(TOSTOP);
+        tc.c_cflag &= ~(CRTSCTS);
+        tc.c_cflag &= ~(CSIZE | PARENB);
+        tc.c_cflag |= CLOCAL | CS8;
+        tc.c_cc[VMIN] = 0;
+        tc.c_cc[VTIME] = 0;
+
+        if (tcsetattr(fd, TCSANOW, &tc) == -1) {
+            log_error("Could not set terminal attributes on %s (%m)", path);
+            goto fail;
+        }
+    }
+#endif
+
+#ifdef __linux__
 set_latency_failed:
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+#endif
+    if (tcflush(fd, TCIOFLUSH) == -1) {
         log_error("Could not flush terminal on %s (%m)", path);
         goto fail;
     }
@@ -960,7 +1005,7 @@ bool UartEndpoint::_change_baud_cb(void *data)
              _name.c_str(),
              _baudrates[_current_baud_idx]);
 
-    set_speed(_baudrates[_current_baud_idx]);
+    set_speed((speed_t)_baudrates[_current_baud_idx]);
 
     return true;
 }
@@ -1029,7 +1074,7 @@ int UartEndpoint::write_msg(const struct buffer *pbuf)
     return r;
 }
 
-int UartEndpoint::add_speeds(const std::vector<speed_t> &bauds)
+int UartEndpoint::add_speeds(const std::vector<uint32_t> &bauds)
 {
     if (bauds.empty()) {
         return -EINVAL;
@@ -1037,7 +1082,7 @@ int UartEndpoint::add_speeds(const std::vector<speed_t> &bauds)
 
     _baudrates = bauds;
 
-    set_speed(_baudrates[0]);
+    set_speed((speed_t)_baudrates[0]);
 
     _change_baud_timeout = Mainloop::get_instance().add_timeout(
         MSEC_PER_SEC * UART_BAUD_RETRY_SEC,
@@ -1156,6 +1201,9 @@ int UdpEndpoint::open_ipv6(const char *ip, unsigned long port, UdpEndpointConfig
 
         struct ipv6_mreq group;
         inet_pton(AF_INET6, ip_str, &group.ipv6mr_multiaddr);
+#ifndef IPV6_ADD_MEMBERSHIP
+#    define IPV6_ADD_MEMBERSHIP IPV6_JOIN_GROUP
+#endif
         if (setsockopt(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &group, sizeof(group)) < 0) {
             log_error("Error setting IPv6 multicast socket options for [%s]:%lu (%m)",
                       ip_str,
@@ -1252,7 +1300,7 @@ bool UdpEndpoint::open(const char *ip, unsigned long port, UdpEndpointConfig::Mo
             nullptr);
     }
 
-    if (fcntl(fd, F_SETFL, O_NONBLOCK | FASYNC) < 0) {
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         log_error("Error setting socket fd as non-blocking for %s:%lu (%m)", ip, port);
         goto fail;
     }
@@ -1535,7 +1583,14 @@ int TcpEndpoint::accept(int listener_fd)
         sock = (struct sockaddr *)&sockaddr;
     }
 
+#ifdef __linux__
     fd = accept4(listener_fd, sock, &addrlen, SOCK_NONBLOCK);
+#else
+    fd = ::accept(listener_fd, sock, &addrlen);
+    if (fd != -1) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
+#endif
     if (fd == -1) {
         return -1;
     }
@@ -1630,7 +1685,7 @@ bool TcpEndpoint::open(const std::string &ip, unsigned long port)
         goto fail;
     }
 
-    if (fcntl(fd, F_SETFL, O_NONBLOCK | FASYNC) < 0) {
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         log_error("Error setting socket fd as non-blocking for %s:%lu (%m)", ip.c_str(), port);
         goto fail;
     }

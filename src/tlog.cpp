@@ -18,7 +18,13 @@
 #include "tlog.h"
 
 #include <assert.h>
-#include <endian.h>
+#ifdef __linux__
+#    include <endian.h>
+#else
+#    include <machine/endian.h>
+#    include <libkern/OSByteOrder.h>
+#    define htobe64(x) OSSwapHostToBigInt64(x)
+#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>

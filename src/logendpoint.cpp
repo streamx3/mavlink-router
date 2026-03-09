@@ -24,7 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
+#ifdef __linux__
+#    include <sys/statvfs.h>
+#else
+#    include <sys/mount.h>
+#endif
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -140,10 +144,17 @@ void LogEndpoint::mark_unfinished_logs()
 
 void LogEndpoint::_delete_old_logs()
 {
-    struct statvfs buf;
     uint64_t free_space;
 
-    if (statvfs(_config.logs_dir.c_str(), &buf) == 0) {
+#ifdef __linux__
+    struct statvfs buf;
+    int fs_ret = statvfs(_config.logs_dir.c_str(), &buf);
+#else
+    struct statfs buf;
+    int fs_ret = statfs(_config.logs_dir.c_str(), &buf);
+#endif
+
+    if (fs_ret == 0) {
         free_space = (uint64_t)buf.f_bsize * buf.f_bavail;
     } else if (errno == ENOENT) {
         // Ignore error - we don't have any logs to delete if directory

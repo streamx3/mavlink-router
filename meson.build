@@ -24,14 +24,18 @@ cc = meson.get_compiler('c')
 
 # Mandatory dependencies
 dep_math = cxx.find_library('m')
-dep_rt = cxx.find_library('rt')
+dep_rt = cxx.find_library('rt', required: host_machine.system() == 'linux')
 dep_thread = dependency('threads')
 
 # Optional dependencies
 systemd_system_unit_dir = get_option('systemdsystemunitdir')
-if systemd_system_unit_dir == 'auto'
+if host_machine.system() == 'linux'
+	if systemd_system_unit_dir == 'auto'
 		dep_systemd = dependency('systemd')
 		systemd_system_unit_dir = dep_systemd.get_variable(pkgconfig: 'systemdsystemunitdir')
+	endif
+else
+	systemd_system_unit_dir = ''
 endif
 
 dep_gtest = dependency('gtest', main : true, required : false)
@@ -128,12 +132,14 @@ mavlink_inc = include_directories('modules/mavlink_c_library_v2/ardupilotmega')
 src_inc = include_directories('src')
 
 # Additonal data to be installed
-configure_file(
-        input: 'mavlink-router.service.in',
-        output: 'mavlink-router.service',
-        configuration: conf,
-        install_dir: systemd_system_unit_dir,
-)
+if systemd_system_unit_dir != ''
+        configure_file(
+                input: 'mavlink-router.service.in',
+                output: 'mavlink-router.service',
+                configuration: conf,
+                install_dir: systemd_system_unit_dir,
+        )
+endif
 
 subdir('src')
 subdir('examples')
